@@ -100,8 +100,25 @@ run_auth_9282() {
 # ---------------------------------------------------------------------------
 # AUTH-9229  -  Algoritmo de hash de contraseñas
 # ---------------------------------------------------------------------------
+# Perfiles PAM sobre los que se aplica el tratamiento de AUTH-9229.
+AUTH9229_PAM_FILES=(
+    /etc/pam.d/system-auth
+    /etc/pam.d/password-auth
+)
+
+# Restaura los perfiles PAM desde las copias A0 creadas por run_auth_9229.
+auth9229_restore_backups() {
+    cp -a /etc/pam.d/system-auth.bak-A0   /etc/pam.d/system-auth
+    cp -a /etc/pam.d/password-auth.bak-A0 /etc/pam.d/password-auth
+}
+
 run_auth_9229() {
     log_section "AUTH-9229 | Algoritmo de hash de contraseñas"
+
+    # Este servidor no está administrado por authselect; el cambio se realiza
+    # directamente en /etc/pam.d/system-auth y password-auth. El objetivo es
+    # SHA-512 con 65.536 rondas en PAM y regenerar los hashes de root y netadmin
+    # con el nuevo factor de costo.
 
     log_step "Verificación independiente"
     log_info "Algoritmo y rondas detectados por cuenta con contraseña activa:"
@@ -121,43 +138,101 @@ run_auth_9229() {
         printf "%-20s algoritmo=%-18s rondas=%s\n", $1, algoritmo, rondas
     }' /etc/shadow
 
-    log_info "Configuración de pam_unix en los perfiles PAM:"
-    grep -HnE '^[[:space:]]*password[[:space:]]+.*pam_unix\.so' /etc/pam.d/system-auth /etc/pam.d/password-auth
+    log_info "Configuración actual de pam_unix en los perfiles PAM:"
+    grep -HnE '^[[:space:]]*password[[:space:]]+.*pam_unix\.so' "${AUTH9229_PAM_FILES[@]}"
 
     log_info "Parámetros de cifrado en /etc/login.defs:"
     grep -E '^[[:space:]]*(ENCRYPT_METHOD|SHA_CRYPT_MIN_ROUNDS|SHA_CRYPT_MAX_ROUNDS)[[:space:]]+' /etc/login.defs
 
     log_step "Solución técnica propuesta"
-    log_info "Estado actual de authselect:"
-    authselect current
-    authselect check
 
-    log_info "Crear perfil personalizado a partir de sssd:"
-    authselect create-profile hardened-passwords -b sssd
+    log_info "Comprobar que existen los perfiles PAM a modificar:"
+    for file in "${AUTH9229_PAM_FILES[@]}"; do
+        if [ ! -f "$file" ]; then
+            log_text "ERROR: no existe $file"
+            return 1
+        fi
+        log_text "OK: $file"
+    done
 
-    log_info "Editar las plantillas del perfil personalizado:"
-    nano /etc/authselect/custom/hardened-passwords/system-auth
-    nano /etc/authselect/custom/hardened-passwords/password-auth
+    log_info "Crear respaldos sin sobrescribir una copia A0 existente:"
+    if [ ! -e /etc/pam.d/system-auth.bak-A0 ]; then
+        cp -a /etc/pam.d/system-auth /etc/pam.d/system-auth.bak-A0
+        log_text "Respaldo creado: /etc/pam.d/system-auth.bak-A0"
+    else
+        log_text "Se conserva el respaldo existente: /etc/pam.d/system-auth.bak-A0"
+    fi
+    if [ ! -e /etc/pam.d/password-auth.bak-A0 ]; then
+        cp -a /etc/pam.d/password-auth /etc/pam.d/password-auth.bak-A0
+        log_text "Respaldo creado: /etc/pam.d/password-auth.bak-A0"
+    else
+        log_text "Se conserva el respaldo existente: /etc/pam.d/password-auth.bak-A0"
+    fi
 
-    log_info "Seleccionar y aplicar el perfil personalizado:"
-    authselect select custom/hardened-passwords -b
-    authselect apply-changes -b
-    authselect check
+    log_info "Aplicar rounds=65536 sobre la línea password ... pam_unix.so:"
+    if ! sed -Ei '
+    /^[[:space:]]*password[[:space:]]+.*pam_unix\.so/ {
+        /rounds=[0-9]+/ s/rounds=[0-9]+/rounds=65536/
+        /rounds=[0-9]+/! s/[[:space:]]*$/ rounds=65536/
+    }' "${AUTH9229_PAM_FILES[@]}"; then
+        log_text "ERROR: no se pudo modificar PAM. Restaurando respaldos."
+        auth9229_restore_backups
+        return 1
+    fi
 
-    log_info "Reverificar la configuración de pam_unix:"
-    grep -E '^[[:space:]]*password[[:space:]]+.*pam_unix\.so' /etc/pam.d/system-auth /etc/pam.d/password-auth
+    log_info "Confirmar rounds=65536 en cada perfil PAM:"
+    for file in "${AUTH9229_PAM_FILES[@]}"; do
+        if ! grep -qE '^[[:space:]]*password[[:space:]]+.*pam_unix\.so.*rounds=65536' "$file"; then
+            log_text "ERROR: no se confirmó rounds=65536 en $file. Restaurando respaldos."
+            auth9229_restore_backups
+            return 1
+        fi
+        log_text "OK: rounds=65536 en $file"
+    done
 
-    log_info "Regenerar las contraseñas para que usen el nuevo algoritmo:"
-    passwd root
-    passwd netadmin
+    log_info "Configuración PAM resultante:"
+    grep -HnE '^[[:space:]]*password[[:space:]]+.*pam_unix\.so' "${AUTH9229_PAM_FILES[@]}"
 
-    log_info "Verificar el hash resultante de root y netadmin:"
-    awk -F: '$1=="root" || $1=="netadmin" {
-        if ($2 ~ /^\$6\$rounds=65536\$/)
-            print $1, "SHA-512, rounds=65536";
+    log_step "Renovación de contraseñas"
+    log_text "La configuración PAM fue validada. A continuación se renuevan las"
+    log_text "contraseñas de root y netadmin de forma interactiva para regenerar"
+    log_text "sus hashes. No cierres la sesión administrativa actual."
+
+    log_info "Cambio de contraseña de root:"
+    if ! passwd root; then
+        log_text "ERROR: no se pudo renovar la contraseña de root."
+        log_text "PAM conserva rounds=65536, pero el tratamiento está incompleto."
+        return 1
+    fi
+
+    log_info "Cambio de contraseña de netadmin:"
+    if ! passwd netadmin; then
+        log_text "ERROR: no se pudo renovar la contraseña de netadmin."
+        log_text "PAM conserva rounds=65536, pero el tratamiento está incompleto."
+        return 1
+    fi
+
+    log_step "Verificación final"
+    log_info "Verificar los hashes sin exponer su contenido:"
+    verification_failed=0
+    for account in root netadmin; do
+        if awk -F: -v user="$account" \
+            '$1 == user && $2 ~ /^\$6\$rounds=65536\$/ {found=1} END {exit !found}' \
+            /etc/shadow; then
+            log_text "$account: SHA-512 con rounds=65536"
         else
-            print $1, "configuración pendiente de verificar"
-    }' /etc/shadow
+            log_text "$account: tratamiento incompleto"
+            verification_failed=1
+        fi
+    done
+
+    if [ "$verification_failed" -ne 0 ]; then
+        log_text "ERROR: no se confirmó el tratamiento completo en todas las cuentas."
+        return 1
+    fi
+
+    log_text "AUTH-9229 tratado correctamente: PAM y los hashes de root y netadmin"
+    log_text "utilizan SHA-512 con rounds=65536."
 }
 
 # ---------------------------------------------------------------------------
